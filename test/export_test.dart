@@ -47,6 +47,217 @@ Future<void> png(String path, ui.Color color) async {
 }
 
 void main() {
+  test('only an unedited video can bypass the canvas', () {
+    const clip = Still(path: 'test.mp4', durationUs: 2000000);
+    final p = Project(images: [clip], endUs: 1000000, durationUs: 2000000);
+    expect(p.needsFrameRendering, isTrue);
+    expect(p.canRenderVideoDirectly, isTrue);
+    expect(
+      p.copy(images: [clip.copy(scale: 1.5)]).canRenderVideoDirectly,
+      isFalse,
+    );
+    expect(p.copy(images: [clip.copy(x: .1)]).canRenderVideoDirectly, isFalse);
+    expect(
+      p.copy(images: [clip.copy(sourceStartUs: 1)]).canRenderVideoDirectly,
+      isFalse,
+    );
+    expect(
+      p
+          .copy(
+            images: [
+              clip.copy(effects: {'flash': .5}),
+            ],
+          )
+          .canRenderVideoDirectly,
+      isFalse,
+    );
+    expect(
+      p
+          .copy(markers: const [Marker(id: 'cut', timeUs: 500000)])
+          .canRenderVideoDirectly,
+      isFalse,
+    );
+    expect(
+      p
+          .copy(
+            captions: const [
+              Caption(id: 'title', text: 'a', startUs: 0, endUs: 1),
+            ],
+          )
+          .canRenderVideoDirectly,
+      isFalse,
+    );
+    expect(
+      p.copy(images: [clip.copy(durationUs: 500000)]).canRenderVideoDirectly,
+      isFalse,
+    );
+  });
+  test('full-frame video respects audio trim, rate and exact end', () async {
+    if (!Platform.isWindows) return;
+    final dir = await Directory.systemTemp.createTemp('tiger_direct_');
+    addTearDown(() => dir.delete(recursive: true));
+    await tone('${dir.path}/music.wav');
+    final path = '${dir.path}/clip.mp4';
+    final generated = await Process.run(mediaTool('ffmpeg'), [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=red:s=854x480:r=30:d=0.5',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=blue:s=854x480:r=30:d=0.5',
+      '-filter_complex',
+      '[0:v][1:v]concat=n=2:v=1:a=0',
+      path,
+    ]);
+    expect(generated.exitCode, 0, reason: '${generated.stderr}');
+    for (final rate in [24, 30, 60]) {
+      final project = Project(
+        audio: '${dir.path}/music.wav',
+        durationUs: 2000000,
+        startUs: 500000,
+        endUs: 1499000,
+        frameRate: rate,
+        resolution: 480,
+        images: [Still(path: path, durationUs: 1000000)],
+      );
+      final out = '${dir.path}/$rate.mp4';
+      await VideoExporter().export(project, out, (_) {});
+      final decoded = await Process.run(mediaTool('ffmpeg'), [
+        '-v',
+        'error',
+        '-i',
+        out,
+        '-vf',
+        'scale=1:1',
+        '-pix_fmt',
+        'rgb24',
+        '-f',
+        'rawvideo',
+        'pipe:1',
+      ], stdoutEncoding: null);
+      expect(decoded.exitCode, 0, reason: '${decoded.stderr}');
+      final bytes = decoded.stdout as List<int>;
+      expect(bytes, hasLength(rate * 3));
+      for (var i = 0; i < rate; i++) {
+        expect(
+          bytes[i * 3] > bytes[i * 3 + 2],
+          i < rate ~/ 2,
+          reason: '$rate fps, frame $i',
+        );
+      }
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+  for (final animated in [false, true]) {
+    test(
+      'bounded export scratch files, exact 60fps cuts (effects=$animated)',
+      () async {
+        if (!Platform.isWindows) return;
+        final dir = await Directory.systemTemp.createTemp('tiger_cut_');
+        addTearDown(() => dir.delete(recursive: true));
+        final scratch = await dir.createTemp();
+        await tone('${dir.path}/sound.wav');
+        await png('${dir.path}/a.png', const ui.Color(0xffff0000));
+        await png('${dir.path}/b.png', const ui.Color(0xff0000ff));
+        final project = Project(
+          audio: '${dir.path}/sound.wav',
+          durationUs: 2000000,
+          startUs: 100000,
+          endUs: 300001,
+          resolution: 480,
+          frameRate: 60,
+          images: [
+            Still(
+              path: '${dir.path}/a.png',
+              effects: animated ? {'zoom': .2} : {},
+            ),
+            Still(path: '${dir.path}/b.png'),
+          ],
+          markers: const [
+            Marker(id: '1', timeUs: 100001),
+            Marker(id: '2', timeUs: 125000),
+            Marker(id: '3', timeUs: 300000),
+          ],
+        );
+        final path = '${dir.path}/cuts.mp4';
+        var peak = 0;
+        final progress = <double>[];
+        await IOOverrides.runZoned(
+          () => VideoExporter().export(project, path, (value) {
+            progress.add(value);
+            final files = scratch
+                .listSync(recursive: true)
+                .whereType<File>()
+                .length;
+            if (files > peak) peak = files;
+          }),
+          getSystemTempDirectory: () => scratch,
+        );
+        expect(scratch.listSync(), isEmpty);
+        expect(progress, orderedEquals([...progress]..sort()));
+        final decoded = await Process.run(mediaTool('ffmpeg'), [
+          '-v',
+          'error',
+          '-i',
+          path,
+          '-vf',
+          'scale=1:1',
+          '-pix_fmt',
+          'rgb24',
+          '-f',
+          'rawvideo',
+          'pipe:1',
+        ], stdoutEncoding: null);
+        expect(decoded.exitCode, 0, reason: '${decoded.stderr}');
+        final bytes = decoded.stdout as List<int>;
+        expect(bytes, hasLength(13 * 3));
+        for (var i = 0; i < 13; i++) {
+          expect(
+            bytes[i * 3 + 2] > bytes[i * 3],
+            i == 1 || i == 12,
+            reason: 'frame $i',
+          );
+        }
+        // The final MP4, plus at most two prepared stills and a time list.
+        expect(peak, lessThanOrEqualTo(animated ? 1 : 4));
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+  }
+  test(
+    'failed encoder leaves existing video intact during frame export',
+    () async {
+      if (!Platform.isWindows) return;
+      final dir = await Directory.systemTemp.createTemp('tiger_failure_');
+      addTearDown(() => dir.delete(recursive: true));
+      await png('${dir.path}/a.png', const ui.Color(0xff880011));
+      final existing = await File('${dir.path}/out.mp4').writeAsString('keep');
+      final project = Project(
+        audio: '${dir.path}/missing.wav',
+        durationUs: 1000000,
+        endUs: 500000,
+        resolution: 480,
+        images: [
+          Still(path: '${dir.path}/a.png', effects: const {'flash': .5}),
+        ],
+      );
+      await expectLater(
+        VideoExporter().export(project, existing.path, (_) {}),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('FFmpeg'),
+          ),
+        ),
+      );
+      expect(await existing.readAsString(), 'keep');
+    },
+    timeout: const Timeout(Duration(minutes: 1)),
+  );
   test('cancelled render preserves an existing destination', () async {
     if (!Platform.isWindows) return;
     final dir = await Directory.systemTemp.createTemp('leos_cancel');

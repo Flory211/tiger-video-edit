@@ -353,6 +353,23 @@ class Project {
     videoCrf: videoCrf ?? this.videoCrf,
   );
   bool get needsFrameRendering =>
+      images.any((s) => s.kind != 'image') || _hasVisualEdits;
+
+  // The encoder must also verify the actual clip duration and geometry.
+  bool get canRenderVideoDirectly {
+    if (images.length != 1 || markers.isNotEmpty || _hasVisualEdits) {
+      return false;
+    }
+    final clip = images.single;
+    return clip.kind == 'video' &&
+        clip.sourceStartUs == 0 &&
+        clip.durationUs >= endUs - startUs &&
+        clip.scale == 1 &&
+        clip.x == 0 &&
+        clip.y == 0;
+  }
+
+  bool get _hasVisualEdits =>
       visualClips.any((c) => c.enabled) ||
       captions.isNotEmpty ||
       (globalEffectsEnabled &&
@@ -361,7 +378,6 @@ class Project {
           )) ||
       images.any(
         (s) =>
-            s.kind != 'image' ||
             s.effectStack.any((e) => e.enabled) ||
             s.animations.any((e) => e.enabled) ||
             s.effects.values.any((v) => v > 0),

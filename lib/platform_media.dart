@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:media_kit/media_kit.dart';
@@ -209,8 +210,9 @@ class VideoExporter {
   Future<void> _run(
     List<String> args,
     void Function(double)? onProgress,
-    int frames,
-  ) async {
+    int frames, {
+    Future<void> Function(IOSink)? writeFrames,
+  }) async {
     _check();
     final proc = await Process.start(mediaTool('ffmpeg'), [
       '-hide_banner',
@@ -224,27 +226,163 @@ class VideoExporter {
     ]);
     _process = proc;
     var errors = '';
-    final errorSub = proc.stderr.transform(utf8.decoder).listen((s) {
-      errors = (errors + s);
-      if (errors.length > 12000) {
-        errors = errors.substring(errors.length - 12000);
-      }
-    });
-    final progressSub = proc.stdout
+    final errorDone = proc.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .forEach((s) {
+          errors = (errors + s);
+          if (errors.length > 12000) {
+            errors = errors.substring(errors.length - 12000);
+          }
+        });
+    final progressDone = proc.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
-        .listen((line) {
+        .forEach((line) {
           if (line.startsWith('frame=')) {
             final frame = int.tryParse(line.substring(6).trim()) ?? 0;
             onProgress?.call((frame / math.max(1, frames)).clamp(0, 1));
           }
         });
-    final code = await proc.exitCode;
-    await errorSub.cancel();
-    await progressSub.cancel();
-    _process = null;
-    _check();
-    if (code != 0) throw StateError('FFmpeg: $errors');
+    // A failed encoder can close the pipe before the next write or close().
+    proc.stdin.done.ignore();
+    try {
+      _check();
+      if (writeFrames != null) {
+        try {
+          await writeFrames(proc.stdin);
+          await proc.stdin.close();
+        } on IOException {
+          _check();
+          // Close the input on a source error too, so FFmpeg can finish.
+          await proc.stdin.close().catchError((Object _) {});
+          if (await proc.exitCode == 0) rethrow;
+        }
+      }
+      final code = await proc.exitCode;
+      await Future.wait([errorDone, progressDone]);
+      _check();
+      if (code != 0) throw StateError('FFmpeg: $errors');
+    } catch (_) {
+      proc.kill();
+      proc.stdin.close().ignore();
+      await proc.exitCode;
+      _check();
+      rethrow;
+    } finally {
+      _process = null;
+    }
+  }
+
+  Future<void> _renderFrames(
+    Project p,
+    ui.ImageByteFormat format,
+    Future<void> Function(int, Uint8List) emit,
+  ) async {
+    final rate = p.frameRate;
+    final source = MediaFrameSource(maxDimension: math.max(p.width, p.height));
+    final schedule = p.segments;
+    bool transition(EffectInstance e) =>
+        e.enabled && effectCategories['Transitions']!.contains(e.type);
+    final globalTransition =
+        p.globalEffectsEnabled &&
+        p.globalEffects.any((l) => l.enabled && l.effects.any(transition));
+    var segmentIndex = 0;
+    ui.Image? previousImage;
+    Still? previousItem;
+    var previousSegment = -1;
+    final previousSource = MediaFrameSource(
+      maxDimension: math.max(p.width, p.height),
+    );
+    final overlaySources = <String, MediaFrameSource>{};
+    try {
+      for (var frame = 0; frame < p.totalFrames; frame++) {
+        _check();
+        while (segmentIndex + 1 < schedule.length &&
+            schedule[segmentIndex + 1].startFrame <= frame) {
+          segmentIndex++;
+        }
+        final segment = schedule[segmentIndex],
+            item = p.images[segment.imageIndex];
+        final localUs =
+            ((frame - segment.startFrame) * 1000000 + rate - 1) ~/ rate;
+        final sourceUs = p.startUs + frame * 1000000 ~/ rate;
+        if (previousSegment != segmentIndex) {
+          previousSegment = segmentIndex;
+          previousImage?.dispose();
+          previousImage = null;
+          previousItem = null;
+          if (segmentIndex > 0 &&
+              (globalTransition || item.effectStack.any(transition))) {
+            final prev = schedule[segmentIndex - 1];
+            previousItem = p.images[prev.imageIndex];
+            previousImage = await previousSource.frame(
+              previousItem,
+              (prev.frameCount - 1) * 1000000 ~/ rate,
+            );
+          }
+        }
+        final image = await source.frame(item, localUs);
+        final active = p.visualClips.where((c) => c.activeAt(sourceUs)).toList()
+          ..sort((a, b) => a.track.compareTo(b.track));
+        final overlayFrames = <VisualFrame>[];
+        for (final c in active) {
+          final decoder = overlaySources.putIfAbsent(
+            c.id,
+            () => MediaFrameSource(maxDimension: math.max(p.width, p.height)),
+          );
+          overlayFrames.add(
+            VisualFrame(
+              c.media,
+              await decoder.frame(c.media, sourceUs - c.startUs),
+              sourceUs - c.startUs,
+              c.opacity,
+            ),
+          );
+        }
+        for (final id
+            in overlaySources.keys
+                .where((id) => !active.any((c) => c.id == id))
+                .toList()) {
+          await overlaySources.remove(id)!.dispose();
+        }
+        final recorder = ui.PictureRecorder();
+        paintFrame(
+          ui.Canvas(recorder),
+          ui.Size(p.width.toDouble(), p.height.toDouble()),
+          image,
+          item,
+          localUs: localUs,
+          sourceUs: sourceUs,
+          captions: p.captions,
+          referenceWidth: p.width.toDouble(),
+          project: p,
+          previousImage: previousImage,
+          previousItem: previousItem,
+          overlays: overlayFrames,
+        );
+        final picture = recorder.endRecording();
+        final output = await picture.toImage(p.width, p.height);
+        try {
+          final data = await output.toByteData(format: format);
+          if (data == null) throw StateError('Не удалось подготовить кадр');
+          await emit(frame, Uint8List.sublistView(data));
+        } finally {
+          image.dispose();
+          picture.dispose();
+          output.dispose();
+          for (final overlay in overlayFrames) {
+            overlay.image.dispose();
+          }
+        }
+      }
+    } finally {
+      await source.dispose();
+      previousImage?.dispose();
+      await previousSource.dispose();
+      for (final decoder in overlaySources.values) {
+        await decoder.dispose();
+      }
+    }
   }
 
   Future<void> export(
@@ -276,129 +414,28 @@ class VideoExporter {
       final staged = '${temp.path}/result.mp4';
       final inputs = <({String path, int frames})>[];
       final animated = p.needsFrameRendering;
-      if (animated) {
-        final source = MediaFrameSource(
-          maxDimension: math.max(p.width, p.height),
-        );
-        final schedule = p.segments;
-        var segmentIndex = 0;
-        ui.Image? previousImage;
-        Still? previousItem;
-        var previousSegment = -1;
-        final previousSource = MediaFrameSource(
-          maxDimension: math.max(p.width, p.height),
-        );
-        final overlaySources = <String, MediaFrameSource>{};
-        try {
-          for (var frame = 0; frame < p.totalFrames; frame++) {
+      if (animated && Platform.isAndroid) {
+        await _renderFrames(p, ui.ImageByteFormat.png, (frame, bytes) async {
+          final path =
+              '${temp!.path}/frame_${frame.toString().padLeft(8, '0')}.png';
+          await File(path).writeAsBytes(bytes);
+          inputs.add((path: path, frames: 1));
+          progress(.65 * (frame + 1) / p.totalFrames);
+        });
+      } else if (!animated) {
+        final frames = <int, String>{};
+        final segments = p.segments;
+        final count = segments.map((s) => s.imageIndex).toSet().length;
+        for (final segment in segments) {
+          final i = segment.imageIndex;
+          if (!frames.containsKey(i)) {
             _check();
-            while (segmentIndex + 1 < schedule.length &&
-                schedule[segmentIndex + 1].startFrame <= frame) {
-              segmentIndex++;
-            }
-            final segment = schedule[segmentIndex],
-                item = p.images[segment.imageIndex];
-            final localUs =
-                ((frame - segment.startFrame) * 1000000 + rate - 1) ~/ rate;
-            final sourceUs = p.startUs + frame * 1000000 ~/ rate;
-            if (previousSegment != segmentIndex) {
-              previousSegment = segmentIndex;
-              previousImage?.dispose();
-              previousImage = null;
-              previousItem = null;
-              if (segmentIndex > 0) {
-                final prev = schedule[segmentIndex - 1];
-                previousItem = p.images[prev.imageIndex];
-                previousImage = await previousSource.frame(
-                  previousItem,
-                  (prev.frameCount - 1) * 1000000 ~/ rate,
-                );
-              }
-            }
-            final image = await source.frame(item, localUs);
-            final active =
-                p.visualClips.where((c) => c.activeAt(sourceUs)).toList()
-                  ..sort((a, b) => a.track.compareTo(b.track));
-            final overlayFrames = <VisualFrame>[];
-            for (final c in active) {
-              final decoder = overlaySources.putIfAbsent(
-                c.id,
-                () =>
-                    MediaFrameSource(maxDimension: math.max(p.width, p.height)),
-              );
-              overlayFrames.add(
-                VisualFrame(
-                  c.media,
-                  await decoder.frame(c.media, sourceUs - c.startUs),
-                  sourceUs - c.startUs,
-                  c.opacity,
-                ),
-              );
-            }
-            for (final id
-                in overlaySources.keys
-                    .where((id) => !active.any((c) => c.id == id))
-                    .toList()) {
-              await overlaySources.remove(id)!.dispose();
-            }
-            final recorder = ui.PictureRecorder();
-            paintFrame(
-              ui.Canvas(recorder),
-              ui.Size(p.width.toDouble(), p.height.toDouble()),
-              image,
-              item,
-              localUs: localUs,
-              sourceUs: sourceUs,
-              captions: p.captions,
-              referenceWidth: p.width.toDouble(),
-              project: p,
-              previousImage: previousImage,
-              previousItem: previousItem,
-              overlays: overlayFrames,
-            );
-            final picture = recorder.endRecording();
-            final output = await picture.toImage(p.width, p.height);
-            try {
-              final data = await output.toByteData(
-                format: ui.ImageByteFormat.png,
-              );
-              if (data == null) throw StateError('Не удалось подготовить кадр');
-              final path =
-                  '${temp.path}/frame_${frame.toString().padLeft(8, '0')}.png';
-              await File(path).writeAsBytes(data.buffer.asUint8List());
-              inputs.add((path: path, frames: 1));
-            } finally {
-              image.dispose();
-              picture.dispose();
-              output.dispose();
-              for (final overlay in overlayFrames) {
-                overlay.image.dispose();
-              }
-            }
-            progress(.65 * (frame + 1) / p.totalFrames);
+            final path = '${temp.path}/still_$i.png';
+            await renderStill(p.images[i], path, p.width, p.height);
+            frames[i] = path;
+            progress(.05 + .05 * frames.length / count);
           }
-        } finally {
-          await source.dispose();
-          previousImage?.dispose();
-          await previousSource.dispose();
-          for (final decoder in overlaySources.values) {
-            await decoder.dispose();
-          }
-        }
-      } else {
-        final frames = <String>[];
-        for (var i = 0; i < p.images.length; i++) {
-          _check();
-          final path = '${temp.path}/still_$i.png';
-          await renderStill(p.images[i], path, p.width, p.height);
-          frames.add(path);
-          progress(.1 * (i + 1) / p.images.length);
-        }
-        for (final segment in p.segments) {
-          inputs.add((
-            path: frames[segment.imageIndex],
-            frames: segment.frameCount,
-          ));
+          inputs.add((path: frames[i]!, frames: segment.frameCount));
         }
       }
       if (Platform.isAndroid) {
@@ -442,13 +479,70 @@ class VideoExporter {
           if (state?['done'] == true) break;
           await Future<void>.delayed(const Duration(milliseconds: 120));
         }
-      } else if (animated) {
-        await _run(
-          [
+      } else {
+        final video = <String>[];
+        String? filter;
+        Future<void> Function(IOSink)? writeFrames;
+        if (p.canRenderVideoDirectly) {
+          final path = p.images.single.path;
+          final info = await inspectMedia(path);
+          if (info.width >= p.width &&
+              info.width * p.height == info.height * p.width &&
+              info.durationUs >= p.endUs - p.startUs) {
+            // Same 30 fps sampling grid as MediaFrameSource. Round the
+            // next frame's timestamp up when resampling to the project rate.
+            video.addAll(['-i', path]);
+            filter =
+                'fps=30:eof_action=pass,scale=${p.width}:${p.height},'
+                'format=rgba,setsar=1,fps=$rate:round=up:eof_action=pass';
+          }
+        }
+        if (!animated) {
+          // Generated filenames only. Use frame-aligned cumulative endpoints
+          // so rounding a long sequence of short cuts never shifts a marker.
+          final list = File('${temp.path}/stills.ffconcat');
+          final timeline = StringBuffer('ffconcat version 1.0\n');
+          var frame = 0, start = 0;
+          for (final input in inputs) {
+            frame += input.frames;
+            final end = frame * 1000000 ~/ rate;
+            timeline.writeln("file '${input.path.split('/').last}'");
+            timeline.writeln('option framerate $rate');
+            timeline.writeln('duration ${end - start}us');
+            start = end;
+          }
+          // The fps filter needs a following timestamp to hold the last still.
+          timeline.writeln("file '${inputs.last.path.split('/').last}'");
+          timeline.writeln('option framerate $rate');
+          await list.writeAsString(timeline.toString());
+          video.addAll(['-f', 'concat', '-safe', '0', '-i', list.path]);
+          filter = 'fps=$rate:round=near';
+        } else if (video.isEmpty) {
+          video.addAll([
+            '-f',
+            'rawvideo',
+            '-pixel_format',
+            'rgba',
+            '-video_size',
+            '${p.width}x${p.height}',
             '-framerate',
             '$rate',
             '-i',
-            '${temp.path}/frame_%08d.png',
+            'pipe:0',
+          ]);
+          writeFrames = (sink) => _renderFrames(p, ui.ImageByteFormat.rawRgba, (
+            frame,
+            bytes,
+          ) async {
+            // Bound memory even when the encoder is slower than the canvas.
+            sink.add(bytes);
+            await sink.flush();
+            progress(.05 + .9 * (frame + 1) / p.totalFrames);
+          });
+        }
+        await _run(
+          [
+            ...video,
             '-ss',
             '${audioStart / 1000000}',
             '-i',
@@ -457,8 +551,7 @@ class VideoExporter {
             '0:v:0',
             '-map',
             '1:a:0',
-            '-frames:v',
-            '${p.totalFrames}',
+            if (filter != null) ...['-vf', filter],
             '-c:v',
             'libx264',
             '-preset',
@@ -479,83 +572,15 @@ class VideoExporter {
             '+faststart',
             staged,
           ],
-          (value) => progress(.65 + .3 * value),
+          writeFrames == null ? (v) => progress(.1 + .85 * v) : null,
           p.totalFrames,
+          writeFrames: writeFrames,
         );
-        await validateVideo(staged, p.totalFrames / rate);
-      } else {
-        var completed = 0;
-        for (var i = 0; i < inputs.length; i++) {
-          final input = inputs[i];
-          await _run(
-            [
-              '-loop',
-              '1',
-              '-framerate',
-              '$rate',
-              '-i',
-              input.path,
-              '-frames:v',
-              '${input.frames}',
-              '-an',
-              '-c:v',
-              'libx264',
-              '-preset',
-              'veryfast',
-              '-crf',
-              '${p.videoCrf}',
-              '-pix_fmt',
-              'yuv420p',
-              '-r',
-              '$rate',
-              '${temp.path}/segment_$i.mp4',
-            ],
-            (value) => progress(
-              .1 + .75 * (completed + value * input.frames) / p.totalFrames,
-            ),
-            input.frames,
-          );
-          completed += input.frames;
-        }
-        final list = File('${temp.path}/segments.txt');
-        await list.writeAsString(
-          [for (var i = 0; i < inputs.length; i++) "file 'segment_$i.mp4'"]
-              .join('\n'),
+        await validateVideo(
+          staged,
+          p.totalFrames / rate,
+          frames: p.totalFrames,
         );
-        await _run(
-          [
-            '-f',
-            'concat',
-            '-safe',
-            '0',
-            '-i',
-            list.path,
-            '-ss',
-            '${audioStart / 1000000}',
-            '-i',
-            inputAudio,
-            '-map',
-            '0:v:0',
-            '-map',
-            '1:a:0',
-            '-c:v',
-            'copy',
-            '-c:a',
-            'aac',
-            '-b:a',
-            '192k',
-            '-af',
-            'apad',
-            '-t',
-            '${p.totalFrames / rate}',
-            '-movflags',
-            '+faststart',
-            staged,
-          ],
-          null,
-          p.totalFrames,
-        );
-        await validateVideo(staged, p.totalFrames / rate);
       }
       _check();
       if (!await File(staged).exists() || await File(staged).length() < 100) {
@@ -604,7 +629,7 @@ class VideoExporter {
   }
 }
 
-Future<void> validateVideo(String path, double seconds) async {
+Future<void> validateVideo(String path, double seconds, {int? frames}) async {
   final result = await Process.run(mediaTool('ffprobe'), [
     '-v',
     'error',
@@ -619,7 +644,11 @@ Future<void> validateVideo(String path, double seconds) async {
   }
   final json = jsonDecode(result.stdout as String) as Map<String, dynamic>;
   final streams = json['streams'] as List;
-  if (!streams.any((s) => s['codec_name'] == 'h264') ||
+  if (!streams.any(
+        (s) =>
+            s['codec_name'] == 'h264' &&
+            (frames == null || s['nb_frames'] == '$frames'),
+      ) ||
       !streams.any((s) => s['codec_name'] == 'aac') ||
       ((double.tryParse(json['format']['duration'] as String) ?? 0) - seconds)
               .abs() >
