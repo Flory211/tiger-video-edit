@@ -10,10 +10,12 @@ import 'model.dart';
 
 class MediaInfo {
   final int durationUs, width, height;
+  final int? directFps;
   const MediaInfo({
     required this.durationUs,
     required this.width,
     required this.height,
+    this.directFps,
   });
 }
 
@@ -40,7 +42,7 @@ Future<MediaInfo> inspectMedia(String path) async {
       '-select_streams',
       'v:0',
       '-show_entries',
-      'stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration',
+      'stream=width,height,duration,codec_name,pix_fmt,start_time,avg_frame_rate,r_frame_rate:stream_tags=rotate:stream_side_data=rotation:format=duration',
       '-of',
       'json',
       path,
@@ -68,10 +70,20 @@ Future<MediaInfo> inspectMedia(String path) async {
     if (width <= 0 || height <= 0 || seconds <= 0) {
       throw const FormatException('Invalid video metadata');
     }
+    // Keep transparency and fractional or variable frame rates on the
+    // preview decoder, which seeks to a new anchor every whole second.
+    final rate = stream['avg_frame_rate'];
+    final regular =
+        stream['codec_name'] == 'h264' &&
+        stream['pix_fmt'] == 'yuv420p' &&
+        double.tryParse('${stream['start_time']}') == 0 &&
+        rate == stream['r_frame_rate'] &&
+        const {'24/1', '25/1', '30/1', '50/1', '60/1'}.contains(rate);
     return MediaInfo(
       durationUs: (seconds * 1000000).round(),
       width: swap ? height : width,
       height: swap ? width : height,
+      directFps: regular ? int.parse((rate as String).split('/').first) : null,
     );
   }
   final codec = await ui.instantiateImageCodec(

@@ -14,6 +14,36 @@ Future<int> red(ui.Image image) async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
+    'direct export requires an opaque clip on a whole-second frame grid',
+    () async {
+      if (!Platform.isWindows) return;
+      final dir = await Directory.systemTemp.createTemp('tiger_grid_');
+      addTearDown(() => dir.delete(recursive: true));
+      for (final (name, rate, codec, expected) in [
+        ('regular', '30', 'libx264', 30),
+        ('fractional', '24000/1001', 'libx264', null),
+        ('transparent', '30', 'qtrle', null),
+      ]) {
+        final path = '${dir.path}/$name.mov';
+        final result = await Process.run(mediaTool('ffmpeg'), [
+          '-v',
+          'error',
+          '-f',
+          'lavfi',
+          '-i',
+          'color=red@0.5:s=64x32:r=$rate:d=1,format=rgba',
+          '-pix_fmt',
+          codec == 'qtrle' ? 'argb' : 'yuv420p',
+          '-c:v',
+          codec,
+          path,
+        ]);
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        expect((await inspectMedia(path)).directFps, expected, reason: name);
+      }
+    },
+  );
+  test(
     '25fps seek anchors match sequential, direct and backward frames',
     () async {
       if (!Platform.isWindows) return;

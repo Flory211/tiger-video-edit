@@ -207,6 +207,57 @@ class VideoExporter {
     if (_cancelled) throw ExportCancelled();
   }
 
+  // Matching nominal rates alone do not rule out a missing or delayed frame.
+  // Read only packet timestamps, allowing for H.264 decode order (B frames).
+  Future<bool> _regularVideo(String path, int fps, int durationUs) async {
+    _check();
+    final count = (durationUs * fps + 999999) ~/ 1000000;
+    final probe = await Process.start(mediaTool('ffprobe'), [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-read_intervals',
+      '%+#${count + 32}',
+      '-show_entries',
+      'packet=pts_time',
+      '-of',
+      'csv=p=0',
+      path,
+    ]);
+    _process = probe;
+    final errors = probe.stderr.drain<void>();
+    final pending = <int>{};
+    var next = 0;
+    try {
+      _check();
+      await for (final line
+          in probe.stdout
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())) {
+        final time = double.tryParse(line);
+        if (time == null || !time.isFinite) return false;
+        final frame = (time * fps).round();
+        if ((time - frame / fps).abs() > .000001 ||
+            frame < next ||
+            !pending.add(frame) ||
+            pending.length > 32) {
+          return false;
+        }
+        while (pending.remove(next)) {
+          next++;
+        }
+      }
+      return await probe.exitCode == 0 && next >= count;
+    } finally {
+      probe.kill();
+      await probe.exitCode;
+      await errors;
+      _process = null;
+      _check();
+    }
+  }
+
   Future<void> _run(
     List<String> args,
     void Function(double)? onProgress,
@@ -486,12 +537,15 @@ class VideoExporter {
         if (p.canRenderVideoDirectly) {
           final path = p.images.single.path;
           final info = await inspectMedia(path);
+          final duration = p.endUs - p.startUs;
           if (info.width >= p.width &&
               info.width * p.height == info.height * p.width &&
-              info.durationUs >= p.endUs - p.startUs) {
+              info.durationUs >= duration &&
+              info.directFps != null &&
+              await _regularVideo(path, info.directFps!, duration)) {
             // Same 30 fps sampling grid as MediaFrameSource. Round the
             // next frame's timestamp up when resampling to the project rate.
-            video.addAll(['-i', path]);
+            video.addAll(['-xerror', '-i', path]);
             filter =
                 'fps=30:eof_action=pass,scale=${p.width}:${p.height},'
                 'format=rgba,setsar=1,fps=$rate:round=up:eof_action=pass';

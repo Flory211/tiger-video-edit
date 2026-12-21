@@ -151,6 +151,58 @@ void main() {
       }
     }
   }, timeout: const Timeout(Duration(minutes: 2)));
+  test('a corrupt middle packet cannot replace an existing MP4', () async {
+    if (!Platform.isWindows) return;
+    final dir = await Directory.systemTemp.createTemp('tiger_bad_clip_');
+    addTearDown(() => dir.delete(recursive: true));
+    await tone('${dir.path}/music.wav');
+    final path = '${dir.path}/clip.mp4';
+    final result = await Process.run(mediaTool('ffmpeg'), [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=s=854x480:r=30:d=1',
+      '-c:v',
+      'libx264',
+      '-g',
+      '1',
+      path,
+    ]);
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    final packets = await Process.run(mediaTool('ffprobe'), [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'packet=pos',
+      '-of',
+      'csv=p=0',
+      path,
+    ]);
+    expect(packets.exitCode, 0);
+    final position = int.parse(
+      (packets.stdout as String).split('\n')[15].trim(),
+    );
+    final bytes = await File(path).readAsBytes();
+    bytes.fillRange(position, position + 4, 0);
+    await File(path).writeAsBytes(bytes);
+    final project = Project(
+      audio: '${dir.path}/music.wav',
+      durationUs: 2000000,
+      endUs: 1000000,
+      resolution: 480,
+      images: [Still(path: path, durationUs: 1000000)],
+    );
+    final output = await File('${dir.path}/existing.mp4').writeAsString('keep');
+    await expectLater(
+      VideoExporter().export(project, output.path, (_) {}),
+      throwsA(isA<StateError>()),
+    );
+    expect(await output.readAsString(), 'keep');
+  }, timeout: const Timeout(Duration(minutes: 1)));
   for (final animated in [false, true]) {
     test(
       'bounded export scratch files, exact 60fps cuts (effects=$animated)',
