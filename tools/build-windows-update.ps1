@@ -44,7 +44,7 @@ if($LASTEXITCODE){throw 'Update installer compilation failed'}
 $taskBuild=[ordered]@{
   version=$taskVersion.Groups[1].Value; build=[int]$taskVersion.Groups[2].Value;
   source=$taskSource; payloadDirectory=$taskPayload;
-  kind='windows-application-update'; baseline='3.0.0+3004/3005';
+  kind='windows-application-update'; baseline='3.0.0+3004/3005, 3.0.1+3006';
   nativeRuntimes='not included; existing compatible files retained';
   publicDefines=@('TVE_GITHUB_OWNER=Flory211','TVE_GITHUB_REPO=tiger-video-edit');
   engineSHA256=$taskEngine

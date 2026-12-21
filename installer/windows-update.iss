@@ -1,8 +1,8 @@
 #ifndef AppVersion
-  #define AppVersion "3.0.1"
+  #define AppVersion "3.0.2"
 #endif
 #ifndef AppBuild
-  #define AppBuild "3006"
+  #define AppBuild "3007"
 #endif
 #ifndef PayloadDir
   #error PayloadDir is required
@@ -155,6 +155,12 @@ begin
   end;
 end;
 
+function SupportedVersion(const Version: String): Boolean;
+begin
+  Result := (Version = '3.0.0.3004') or (Version = '3.0.0.3005') or
+            (Version = '3.0.1.3006') or (Version = '{#AppVersion}.{#AppBuild}');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Root, Version: String; I: Integer;
 begin
@@ -169,18 +175,16 @@ begin
     if FileExists(BackupDir + '\CLEANUP') then ClearOwnedBackup
     else if FileExists(BackupDir + '\READY') then begin
       if not GetVersionNumbersString(BackupDir + '\tiger_video_edit.exe', Version) then Exit;
-      if (Version <> '3.0.0.3004') and (Version <> '3.0.0.3005') and
-         (Version <> '{#AppVersion}.{#AppBuild}') then Exit;
+      if not SupportedVersion(Version) then Exit;
       for I := 0 to GetArrayLength(PayloadPaths) - 1 do
         if FileExists(Root + '\' + PayloadPaths[I]) and not IsUnlocked(Root + '\' + PayloadPaths[I]) then Exit;
       if not RestoreBackup then Exit;
     end else ClearOwnedBackup;
     if DirExists(BackupDir) then Exit;
   end;
-  Result := 'Это обновление для установленного Tiger Video Edit 3.0.0 (сборка 3004/3005). Базовая программа не найдена в выбранной папке.';
+  Result := 'Для обновления нужен Tiger Video Edit 3.0.0 (сборка 3004 или 3005) или 3.0.1 (сборка 3006). Совместимая версия не найдена.';
   if not GetVersionNumbersString(Root + '\tiger_video_edit.exe', Version) then Exit;
-  if (Version <> '3.0.0.3004') and (Version <> '3.0.0.3005') and
-     (Version <> '{#AppVersion}.{#AppBuild}') then Exit;
+  if not SupportedVersion(Version) then Exit;
   Result := 'Не найдены необходимые компоненты установленной программы. Обновление не изменило файлы.';
   if not FileExists(Root + '\data\app.so') or
      not FileExists(Root + '\flutter_windows.dll') or

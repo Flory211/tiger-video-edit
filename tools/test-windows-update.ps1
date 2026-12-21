@@ -33,6 +33,7 @@ function Assert-SameSnapshot($Before,$After){
 if((Invoke-UpdateTest $taskEmpty 'missing-base') -eq 0){throw 'Missing base was accepted'}
 if((Get-ChildItem -LiteralPath $taskEmpty -Recurse -File).Count -ne 0){throw 'Missing-base test copied application files'}
 $taskBefore=Get-UpdateSnapshot $taskApp
+$taskBaseVersion=(Get-Item -LiteralPath (Join-Path $taskApp 'tiger_video_edit.exe')).VersionInfo.FileVersion
 $taskLock=[IO.File]::Open((Join-Path $taskApp 'data/app.so'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
 try {
   if((Invoke-UpdateTest $taskApp 'locked-app') -eq 0){throw 'Locked application was accepted'}
@@ -63,6 +64,7 @@ foreach($taskKey in $taskBefore.Keys){
   if(!$taskManifest.PSObject.Properties[$taskKey] -and $taskBefore[$taskKey] -ne $taskAfter[$taskKey]){throw "Runtime/user file changed: $taskKey"}
 }
 $taskVersion=(Get-Item -LiteralPath (Join-Path $taskApp 'tiger_video_edit.exe')).VersionInfo.FileVersion
-if($taskVersion -ne '3.0.1+3006'){throw "Unexpected application version: $taskVersion"}
+if($taskVersion -ne '3.0.2+3007'){throw "Unexpected application version: $taskVersion"}
+Write-Output "Verified $taskBaseVersion -> $taskVersion"
 [ordered]@{result='PASS';missingBase='refused';lockedApplication='refused unchanged';lockedLaterAsset='refused unchanged';wrongEngine='refused unchanged';copyFailure='rolled back unchanged';validBase='updated';version=$taskVersion;runtimesAndUserFiles='unchanged';isolatedDirectory=$taskArea} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskArea 'RESULT.json') -Encoding utf8
 Get-Content (Join-Path $taskArea 'RESULT.json')

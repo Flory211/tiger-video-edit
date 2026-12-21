@@ -1,4 +1,6 @@
-# Windows application update 3.0.1 sources and prerequisites
+# Windows application update 3.0.2 sources and prerequisites
+
+Compatible installations include 3.0.0 builds 3004 and 3005, and 3.0.1 build 3006.
 
 The published `Windows-x64-Update-Setup.exe` contains the Tiger runner and `data/`
 (AOT application, ICU data, Flutter assets and compressed `NOTICES.Z`). It retains

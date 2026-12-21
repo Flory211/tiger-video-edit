@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.2 — Windows export
+
+- Stream composited frames to FFmpeg without writing a PNG per frame. Use a single encode for still timelines and skip the canvas for compatible full-frame video.
+- Keep cut timestamps aligned to output frames at 24, 30 and 60 fps. Verify the video frame count before replacing a destination.
+- Windows build 3007 updates 3.0.0 builds 3004/3005 and 3.0.1 build 3006 in place.
+
 ## 3.0.1 — music discovery
 
 - Phonk, Drift phonk, Brazilian phonk, Brazilian funk and Montagem quick searches, including Russian aliases. Focused phonk requests use title matching because the service's broad search can miss the keyword.
